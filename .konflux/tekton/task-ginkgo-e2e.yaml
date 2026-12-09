@@ -89,9 +89,10 @@ spec:
       type: string
       description: >
         When "true", wait for the operator to finish re-rolling tkn-cli-serve
-        after an upgrade and re-download tkn/opc until the served client matches
-        the installed CSV's minor, so post-upgrade suites validate the upgraded
-        operator with the upgraded CLI rather than the cached pre-upgrade one.
+        after an upgrade (until it runs the installed CSV's
+        IMAGE_ADDONS_TKN_CLI_SERVE image) and re-download tkn/opc, so post-upgrade
+        suites validate the upgraded operator with the upgraded CLI rather than
+        the cached pre-upgrade one.
         Mirrors release-tests-infra's refresh_cli_from_upgraded_cluster.
       default: "false"
     - name: STATE_CONFIGMAP
@@ -383,86 +384,92 @@ spec:
 
         # After upgrade the operator re-rolls tkn-cli-serve asynchronously, so a
         # post-upgrade suite that samples too early gets the stale pre-upgrade CLI.
-        # When WAIT_FOR_UPGRADED_CLI is set, wait for the roll-out, then hard-gate on
-        # the upgraded MINOR (rollout status alone can pass on the old generation).
-        # Prefer the exact upgraded PATCH, but z-streams don't always republish the
-        # CLI, so fall back to the previous same-minor client instead of timing out.
+        # When WAIT_FOR_UPGRADED_CLI is set, wait until tkn-cli-serve runs the image
+        # the upgraded CSV asks for (IMAGE_ADDONS_TKN_CLI_SERVE) and that roll-out has
+        # finished, then download the CLIs. This does not compare version numbers:
+        # on next/nightly the CLI versions don't follow the operator version
+        # (operator 5.0.5-x, opc 1.2x), and a z-stream that doesn't republish the
+        # CLI simply keeps the same image, which is then the right one.
         # No shared cache: every post-upgrade task refreshes its own copy.
         if [[ "${WAIT_FOR_UPGRADED_CLI:-false}" == "true" ]]; then
-          # The target version gates the whole refresh, so this read must succeed with
-          # a nonempty installedCSV. A swallowed failure would leave want/want_minor
-          # empty and make the loop below accept ANY healthy CLI (including the stale
-          # pre-upgrade client) as an exact match, so retry and fail closed instead.
-          want=""
+          # Both reads below gate the whole refresh, so they must succeed. A swallowed
+          # failure would leave the target empty and accept the stale pre-upgrade CLI,
+          # so retry and fail closed instead.
+          csv=""
           for _ in $(seq 1 6); do
-            want="$(oc get subscription "${SUBSCRIPTION_NAME}" -n openshift-operators \
+            csv="$(oc get subscription "${SUBSCRIPTION_NAME}" -n openshift-operators \
               -o jsonpath='{.status.installedCSV}' 2>/dev/null || true)"
-            want="${want#${SUBSCRIPTION_NAME}.v}"                   # target patch, e.g. 1.24.1
-            [[ -n "${want}" ]] && break
+            [[ -n "${csv}" ]] && break
             echo "  installedCSV for ${SUBSCRIPTION_NAME} not readable yet; retrying..."
             sleep 5
           done
-          if [[ -z "${want}" ]]; then
-            echo "ERROR: could not read the upgraded installedCSV for ${SUBSCRIPTION_NAME}; cannot gate on the upgraded CLI version" >&2
+          if [[ -z "${csv}" ]]; then
+            echo "ERROR: could not read the upgraded installedCSV for ${SUBSCRIPTION_NAME}; cannot gate on the upgraded CLI" >&2
             exit 1
           fi
-          want_minor="$(echo "${want}" | cut -d. -f1-2)"           # target minor, e.g. 1.24
-          echo "Refreshing CLIs from upgraded cluster (operator ${want}, want opc minor ${want_minor})"
+          want="${csv#${SUBSCRIPTION_NAME}.v}"                       # e.g. 1.24.1 or 5.0.5-932
+          want_image=""
+          for _ in $(seq 1 6); do
+            want_image="$(oc get csv "${csv}" -n openshift-operators \
+              -o jsonpath='{.spec.install.spec.deployments[*].spec.template.spec.containers[*].env[?(@.name=="IMAGE_ADDONS_TKN_CLI_SERVE")].value}' 2>/dev/null || true)"
+            want_image="${want_image%% *}"                         # first match if several containers carry it
+            [[ -n "${want_image}" ]] && break
+            echo "  IMAGE_ADDONS_TKN_CLI_SERVE not readable from ${csv} yet; retrying..."
+            sleep 5
+          done
+          if [[ -z "${want_image}" ]]; then
+            echo "ERROR: could not read IMAGE_ADDONS_TKN_CLI_SERVE from ${csv}; cannot gate on the upgraded CLI" >&2
+            exit 1
+          fi
+          # Compare by digest: the operator may rewrite the registry host
+          # (TEKTON_REGISTRY_OVERRIDE) but never the digest.
+          image_id() { if [[ "$1" == *@* ]]; then echo "${1##*@}"; else echo "$1"; fi; }
+          # rollout status stops counting an old pod as soon as it is marked for
+          # deletion, but that pod can still answer the route for a moment. So also
+          # require every tkn-cli-serve pod still listed (terminating ones included)
+          # to run the wanted image. A failed or empty read counts as "not yet".
+          only_upgraded_pods() {
+            local imgs img
+            imgs="$(oc get pods -n openshift-pipelines -l app=tkn-cli-serve \
+              -o jsonpath='{range .items[*]}{.spec.containers[?(@.name=="tkn-cli-serve")].image}{"\n"}{end}' 2>/dev/null)" || return 1
+            [[ -n "${imgs}" ]] || return 1
+            while read -r img; do
+              [[ -z "${img}" || "$(image_id "${img}")" == "$(image_id "${want_image}")" ]] || return 1
+            done <<< "${imgs}"
+          }
+          echo "Refreshing CLIs from upgraded cluster (operator ${want}, waiting for tkn-cli-serve to run ${want_image})"
           deadline=$((SECONDS + 600))
-          grace_deadline=0          # bounded wait for the exact patch, armed once the upgraded minor is served
-          exact=false
-          healthy_minor=false       # the most recent attempt confirmed a healthy, same-minor CLI
-          fallback_served=""
-          served=""
+          refreshed=false
+          current=""
           while (( SECONDS < deadline )); do
-            # Re-evaluate readiness every attempt: a stale earlier success must never
-            # let the tests proceed if the re-roll later breaks and never recovers.
-            healthy_minor=false
-            # Require the roll-out to actually complete before sampling, so we never
-            # read a 503/old binary mid-roll.
-            if oc rollout status deployment/tkn-cli-serve -n openshift-pipelines --timeout=60s >/dev/null 2>&1 \
-              && download_cluster_cli; then
-              served="$(opc version 2>/dev/null | grep -iE 'client' \
-                | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
-              served_minor="$(echo "${served}" | cut -d. -f1-2)"
-              if [[ "${served_minor}" == "${want_minor}" ]]; then
-                healthy_minor=true
-                fallback_served="${served}"
-                if [[ "${served}" == "${want}" ]]; then
-                  exact=true
-                  break
-                fi
-                # Same minor but not the exact upgraded patch. rollout status can pass
-                # on the old revision before the operator starts the re-roll, so give
-                # the newer CLI a bounded grace to appear before accepting the previous
-                # same-minor client (correct only if no new CLI was published for this
-                # z-stream).
-                [[ "${grace_deadline}" -eq 0 ]] && grace_deadline=$((SECONDS + 180))
-                if (( SECONDS >= grace_deadline )); then
-                  echo "tkn-cli-serve still serving opc ${served:-unknown} after grace; no newer CLI published for operator ${want}, using the previous same-minor client"
-                  break
-                fi
-                echo "  operator ${want} but tkn-cli-serve serving opc ${served:-unknown}; waiting for a newer CLI..."
-              else
-                echo "  tkn-cli-serve still serving opc ${served:-unknown} (want minor ${want_minor}); retrying..."
-              fi
+            current="$(oc get deployment tkn-cli-serve -n openshift-pipelines \
+              -o jsonpath='{.spec.template.spec.containers[?(@.name=="tkn-cli-serve")].image}' 2>/dev/null || true)"
+            if [[ -z "${current}" || "$(image_id "${current}")" != "$(image_id "${want_image}")" ]]; then
+              echo "  tkn-cli-serve still on ${current:-<not found>}; waiting for the upgraded operator to re-roll it..."
+            # The spec already has the upgraded image. Download only once the roll-out
+            # has finished and no pod with another image is left, so we never read a
+            # 503/old binary mid-roll.
+            elif oc rollout status deployment/tkn-cli-serve -n openshift-pipelines --timeout=60s >/dev/null 2>&1 \
+              && only_upgraded_pods && download_cluster_cli; then
+              refreshed=true
+              break
             else
-              echo "  tkn-cli-serve roll-out not complete yet; retrying..."
+              echo "  tkn-cli-serve runs the upgraded image, but the roll-out or the CLI download is not done yet; retrying..."
             fi
             sleep 10
           done
-          # Accept the exact upgraded patch, or the healthy same-minor client from the
-          # most recent attempt: reaching the deadline while the upgraded minor is served
-          # is still success (patch preference is best-effort). healthy_minor resets each
-          # attempt, so a stale earlier sample can never slip through.
-          if [[ "${exact}" == "true" ]]; then
-            echo "CLI refreshed to upgraded operator version opc ${served}"
-          elif [[ "${healthy_minor}" == "true" && -n "${fallback_served}" ]]; then
-            echo "No newer CLI published for operator ${want}; using the previous same-minor client opc ${fallback_served}"
+          if [[ "${refreshed}" == "true" ]]; then
+            served="$(opc version 2>/dev/null | grep -iE 'client' \
+              | grep -oE '[0-9]+\.[0-9]+(\.[0-9]+)?' | head -1)"
+            echo "CLI refreshed from the upgraded tkn-cli-serve (${current}); opc client ${served:-unknown}"
           else
-            # Never reaching a healthy upgraded minor means the re-roll did not finish; a
-            # stale pre-upgrade CLI would silently test the wrong version, so fail loudly.
-            echo "ERROR: timed out after 600s waiting for tkn-cli-serve to serve opc minor ${want_minor}; refusing to run tests with a stale CLI" >&2
+            # The re-roll never finished; a stale pre-upgrade CLI would silently test
+            # the wrong version, so fail loudly.
+            if [[ -n "${current}" && "$(image_id "${current}")" == "$(image_id "${want_image}")" ]]; then
+              echo "ERROR: timed out after 600s: tkn-cli-serve runs ${want_image}, but its roll-out or the CLI download never finished; refusing to run tests with a stale CLI" >&2
+            else
+              echo "ERROR: timed out after 600s waiting for tkn-cli-serve to run ${want_image} (still on ${current:-<not found>}); refusing to run tests with a stale CLI" >&2
+            fi
             exit 1
           fi
         elif [[ "${MODE}" == "install" ]]; then

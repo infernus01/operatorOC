@@ -755,7 +755,8 @@ spec:
     # the subscription/CSV to reach Succeeded, then checks the operator is healthy
     # (TektonConfig, RBAC, quickstarts). switch-to-upgrade-catalog already flipped the
     # CSV, so tkn-cli-serve is re-rolling here; WAIT_FOR_UPGRADED_CLI waits for that
-    # roll-out (route 503s mid-roll) and refreshes the CLI to the upgraded minor.
+    # roll-out (route 503s mid-roll) until tkn-cli-serve runs the upgraded CSV's
+    # image, then refreshes the CLI from it.
     - name: update-pipelines-operator
       runAfter:
         - switch-to-upgrade-catalog
